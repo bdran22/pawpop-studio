@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """PAWPOP sandbox -> GitHub durability sync (upload-first policy).
 
-Packages the sandbox EP004 production assets (animated clips, keyframes,
-VO wavs, timeline + statuses) and uploads them as a single release asset
-`ep004_latest.tar.gz` on the repo's `sandbox-archive` release. Uploads only
-when the asset manifest changed, so idle runs cost nothing.
-
-Secrets are read from PAWPOP_STUDIO/secrets/ and never printed.
+Packages EP004 production assets and EP005 work assets into release assets
+ep004_latest.tar.gz / ep005_latest.tar.gz on the repo's sandbox-archive
+release. Uploads only when the asset manifest changed, so idle runs cost
+nothing. Secrets are read from PAWPOP_STUDIO/secrets/ and never printed.
 """
 import hashlib
 import json
-import os
 import tarfile
 import time
 import urllib.request
@@ -25,8 +22,6 @@ MARKER5 = Path("/home/z/my-project/.gh_sync_state_ep005.json")
 TAG = "sandbox-archive"
 ASSET_NAME = "ep004_latest.tar.gz"
 ASSET5_NAME = "ep005_latest.tar.gz"
-
-INCLUDE = ["clips", "keyframes", "audio", "render"]  # render: scene mp4s, durability
 
 
 def manifest() -> str:
@@ -55,8 +50,9 @@ def api(path: str, payload=None, method=None, token=None, raw=None, ctype=None):
     elif payload is not None:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request("https://api.github.com" + path if not path.startswith("https://") else path,
-                                 data=data, headers=headers, method=method or ("POST" if data else "GET"))
+    url = path if path.startswith("https://") else "https://api.github.com" + path
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method=method or ("POST" if data else "GET"))
     with urllib.request.urlopen(req, timeout=300) as r:
         body = r.read()
     return json.loads(body) if body and not ctype else (body or b"")
@@ -78,7 +74,8 @@ def get_release(token):
     except Exception:
         return api(f"/repos/{REPO}/releases",
                    {"tag_name": TAG, "name": TAG,
-                    "body": "Sandbox-produced EP004/EP005 assets (durability archive)"}, token=token)
+                    "body": "Sandbox-produced EP004/EP005 assets (durability archive)"},
+                   token=token)
 
 
 def upload_asset(rel, token, name, path):
@@ -101,47 +98,55 @@ def upload_asset(rel, token, name, path):
 
 def main():
     token = (SEC / "github_pat.txt").read_text().strip()
-    m = manifest()
-    ep004_changed = not (MARKER.exists() and json.loads(MARKER.read_text()).get("manifest") == m)
     t0 = time.time()
-    if ep004_changed:
-        tar = Path("/tmp/ep004_latest.tar.gz")
-        with tarfile.open(tar, "w:gz") as tf:
-            for sub in ("clips", "keyframes", "audio"):
-                d = SRC / sub
-                if d.exists():
-                    tf.add(d, arcname=f"ep004/{sub}")
-            for f in ("ep004_timeline.json", "engine_a_status.json", "kie_status.json",
-                      "engine_d_status.json", "upload_metadata.json", "pending_tasks.json"):
-                p = SRC / f
-                if p.exists():
-                    tf.add(p, arcname=f"ep004/{f}")
-        size = tar.stat().st_size
-        rel = get_release(token)
-        out = upload_asset(rel, token, ASSET_NAME, tar)
-        MARKER.write_text(json.dumps({"manifest": m, "asset_id": out.get("id"),
-                                      "size": size, "at": time.time()}))
-        print(f"sync: uploaded {ASSET_NAME} {size/1e6:.1f}MB in {time.time()-t0:.0f}s "
-              f"(clips+keyframes+audio+timeline)")
-    else:
-        print("sync ep004: unchanged, skip")
+    # ---- EP004 archive
+    try:
+        m = manifest()
+        if MARKER.exists() and json.loads(MARKER.read_text()).get("manifest") == m:
+            print("sync ep004: unchanged, skip")
+        elif SRC.exists():
+            tar = Path("/tmp/ep004_latest.tar.gz")
+            with tarfile.open(tar, "w:gz") as tf:
+                for sub in ("clips", "keyframes", "audio"):
+                    d = SRC / sub
+                    if d.exists():
+                        tf.add(d, arcname=f"ep004/{sub}")
+                for f in ("ep004_timeline.json", "engine_a_status.json", "kie_status.json",
+                          "engine_d_status.json", "upload_metadata.json", "pending_tasks.json"):
+                    p = SRC / f
+                    if p.exists():
+                        tf.add(p, arcname=f"ep004/{f}")
+            rel = get_release(token)
+            out = upload_asset(rel, token, ASSET_NAME, tar)
+            MARKER.write_text(json.dumps({"manifest": m, "asset_id": out.get("id"),
+                                          "size": tar.stat().st_size, "at": time.time()}))
+            print(f"sync: uploaded {ASSET_NAME} {tar.stat().st_size/1e6:.1f}MB "
+                  f"in {time.time()-t0:.0f}s")
+        else:
+            print("sync ep004: source missing, skip")
+    except Exception as e:
+        print(f"sync ep004 FAIL: {str(e)[:140]}")
 
-    # ---- EP005 work assets durability (VO/keyframes/clips survive snapshot wipes)
-    m5 = manifest5()
-    if m5 != "none":
-        if MARKER5.exists() and json.loads(MARKER5.read_text()).get("manifest") == m5:
+    # ---- EP005 work assets (vo/keyframes/clips survive snapshot wipes)
+    try:
+        m5 = manifest5()
+        if m5 == "none":
+            print("sync ep005: nothing to archive")
+        elif MARKER5.exists() and json.loads(MARKER5.read_text()).get("manifest") == m5:
             print("sync ep005: unchanged, skip")
-            return
-        t5 = time.time()
-        tar5 = Path("/tmp/ep005_latest.tar.gz")
-        with tarfile.open(tar5, "w:gz") as tf:
-            tf.add(EP5, arcname="ep005")
-        rel = get_release(token)
-        out5 = upload_asset(rel, token, ASSET5_NAME, tar5)
-        MARKER5.write_text(json.dumps({"manifest": m5, "asset_id": out5.get("id"),
-                                       "size": tar5.stat().st_size, "at": time.time()}))
-        print(f"sync: uploaded {ASSET5_NAME} {tar5.stat().st_size/1e6:.1f}MB "
-              f"in {time.time()-t5:.0f}s (vo+keyframes+clips+reports)")
+        else:
+            t5 = time.time()
+            tar5 = Path("/tmp/ep005_latest.tar.gz")
+            with tarfile.open(tar5, "w:gz") as tf:
+                tf.add(EP5, arcname="ep005")
+            rel = get_release(token)
+            out5 = upload_asset(rel, token, ASSET5_NAME, tar5)
+            MARKER5.write_text(json.dumps({"manifest": m5, "asset_id": out5.get("id"),
+                                           "size": tar5.stat().st_size, "at": time.time()}))
+            print(f"sync: uploaded {ASSET5_NAME} {tar5.stat().st_size/1e6:.1f}MB "
+                  f"in {time.time()-t5:.0f}s (vo+keyframes+clips+reports)")
+    except Exception as e:
+        print(f"sync ep005 FAIL: {str(e)[:140]}")
 
 
 if __name__ == "__main__":

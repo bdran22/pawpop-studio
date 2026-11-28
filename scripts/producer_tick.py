@@ -2,15 +2,16 @@
 """PAWPOP producer tick — one command = one durable production step.
 
 Order:
-  1. Restore EP005 work assets from GitHub release if the sandbox was recycled.
-  2. zai_driver: patient serial submits + parallel polls (rate-limit aware).
-  3. studio.pipeline --run: VO/keyframes gaps, HF engines (E/F), completion.
-  4. gh_sync.py: push all work assets to GitHub (durability).
-  5. Print ONE status line (used by cron replies).
+  1. Restore EP005 work assets from GitHub release if the sandbox was wiped.
+  2. studio.pipeline --run: keyframes/clips (HF engines + zai), auto-finish.
+  3. gh_sync.py: push all work assets to GitHub (durability).
+  4. Print ONE status line (used by cron replies).
 
 Never uploads anything (SLOT PUBLISHER owns uploads). Never fabricates.
 """
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -18,9 +19,9 @@ from pathlib import Path
 
 ROOT = Path("/home/z/my-project/pawpop-studio")
 ASSETS = ROOT / "work/assets/ep005"
-ENV = dict(**__import__("os").environ,
+ENV = dict(**os.environ,
            PAWPOP_VO_PROVIDER="edge",
-           PAWPOP_ENABLE_ENGINE_K="1")
+           PAWPOP_ZAI_BACKOFF_BUDGET=os.environ.get("PAWPOP_ZAI_BACKOFF_BUDGET", "420"))
 
 
 def run(cmd, timeout, **kw):
@@ -35,39 +36,66 @@ def counts():
     return vo, kf, cl
 
 
+def restore_from_github():
+    """Pull ep005_latest.tar.gz release asset and extract into work/assets/ep005."""
+    import urllib.request
+    token = Path("/home/z/my-project/PAWPOP_STUDIO/secrets/github_pat.txt").read_text().strip()
+    req = urllib.request.Request(
+        "https://api.github.com/repos/bdran22/pawpop-studio/releases/tags/sandbox-archive",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "pawpop"})
+    rel = json.load(urllib.request.urlopen(req, timeout=30))
+    url = next((a["url"] for a in rel.get("assets", [])
+                if a["name"] == "ep005_latest.tar.gz"), None)
+    if not url:
+        return "no-archive"
+    req2 = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}", "User-Agent": "pawpop",
+        "Accept": "application/octet-stream"})
+    tar = Path("/tmp/ep005_restore.tar.gz")
+    with urllib.request.urlopen(req2, timeout=560) as r, open(tar, "wb") as f:
+        while True:
+            c = r.read(1 << 22)
+            if not c:
+                break
+            f.write(c)
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-xzf", str(tar), "-C", str(ASSETS)], check=True,
+                   capture_output=True)
+    tar.unlink()
+    nested = ASSETS / "ep005"
+    if nested.exists():
+        for p in nested.iterdir():
+            if not (ASSETS / p.name).exists():
+                shutil.move(str(p), str(ASSETS / p.name))
+        try:
+            nested.rmdir()
+        except OSError:
+            pass
+    return "restored"
+
+
 def main():
     t0 = time.time()
     vo, kf, cl = counts()
     restored = ""
     if kf == 0 and vo == 0:
-        r = run([sys.executable, "-c",
-                 "import sys; sys.path.insert(0,'.');"
-                 "from studio.pipeline import restore_assets_from_github;"
-                 "from studio import config;"
-                 "import shutil, pathlib;"
-                 "d = config.ASSETS/'ep005';"
-                 "print('restore:', restore_assets_from_github('EP005'))"],
-                timeout=560)
-        restored = f" restore={r.stdout.strip()[-40:]}" if r.returncode == 0 else ""
-        # flatten nested dir if the archive was double-wrapped
-        nested = ASSETS / "ep005"
-        if nested.exists():
-            for p in nested.iterdir():
-                shutil_move(p)
-            nested.rmdir()
+        try:
+            restored = f" [{restore_from_github()}]"
+        except Exception as e:
+            restored = f" [restore FAIL {str(e)[:60]}]"
         vo, kf, cl = counts()
 
-    # zai patient driver (submits are rate limited; polls are free)
-    zout = run([sys.executable, "-m", "studio.zai_driver", "--budget-min", "7"],
-               timeout=500)
-    # pipeline (HF E/F engines, VO/KF gaps, auto-finish)
+    # production round (HF engines primary; zai patient; no Ken Burns)
     pout = run([sys.executable, "-m", "studio.pipeline", "--run",
-                "--produce-budget-min", "4"], timeout=400)
+                "--produce-budget-min", "7"], timeout=480)
 
     # durability push
-    sync = run([sys.executable, "/home/z/my-project/scripts/gh_sync.py"],
-               timeout=560)
-    sync_line = (sync.stdout.strip().splitlines() or [""])[-1][:60]
+    try:
+        sync = run([sys.executable, "/home/z/my-project/scripts/gh_sync.py"],
+                   timeout=560)
+        sync_line = (sync.stdout or "").strip().splitlines()[-1][:60] if sync.stdout else "?"
+    except Exception as e:
+        sync_line = f"FAIL {str(e)[:50]}"
 
     vo, kf, cl = counts()
     st = {}
@@ -75,23 +103,10 @@ def main():
         st = json.loads((ROOT / "state/state.json").read_text()).get("episodes", {}).get("EP005", {})
     except Exception:
         pass
-    line = (f"PRODUCER vo={vo} kf={kf} clips={cl}/38 "
-            f"status={st.get('status', 'producing')} "
-            f"zai={'ok' if zout.returncode == 0 else 'rc' + str(zout.returncode)} "
-            f"sync='[{sync_line}]'{restored} ({time.time()-t0:.0f}s)")
-    print(line)
-    # verbose tail for the log
-    for tag, out in (("ZAI", zout), ("PIPE", pout)):
-        tail = [ln for ln in (out.stdout or "").strip().splitlines() if ln][-3:]
-        for ln in tail:
-            print(f"  {tag} {ln[:110]}")
-
-
-def shutil_move(p):
-    import shutil
-    dest = ASSETS / p.name
-    if not dest.exists():
-        shutil.move(str(p), str(dest))
+    print(f"PRODUCER vo={vo} kf={kf} clips={cl}/38 status={st.get('status','producing')} "
+          f"sync=[{sync_line}]{restored} ({time.time()-t0:.0f}s)")
+    for ln in [l for l in (pout.stdout or "").strip().splitlines() if l][-3:]:
+        print(f"  PIPE {ln[:110]}")
 
 
 if __name__ == "__main__":
