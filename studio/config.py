@@ -80,6 +80,11 @@ HF_TOKEN_PATH = Path(os.environ.get(
     "PAWPOP_HF_TOKEN_PATH", "/home/z/my-project/PAWPOP_STUDIO/secrets/hf_token.txt"))
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 WAN_SPACE = os.environ.get("WAN_SPACE", "Upsampler/wan-2-2-14b-image-to-video")
+# ENGINE-E space pool: same /generate_video signature, tried in order; a
+# space with a broken upload store (AppError /tmp/gradio) is skipped for
+# the rest of the process and the next space takes over.
+WAN_SPACE_POOL = [s for s in os.environ.get("WAN_SPACE_POOL",
+    "Upsampler/wan-2-2-14b-image-to-video,Saravutw/WAN2.2_I2V_LIGHTNING_4-8step_custom").split(",") if s]
 ENABLE_ENGINE_E = os.environ.get("PAWPOP_ENABLE_ENGINE_E", "1") == "1"
 
 # ------------------------------------------------------------------ ENGINE-F pool (free HF ZeroGPU spaces)
@@ -97,6 +102,25 @@ HF_QUOTA_COOLDOWN_H = float(os.environ.get("PAWPOP_HF_COOLDOWN_H", "3"))
 # never ship half-done while waiting for quota/credits.
 ENABLE_ENGINE_K = os.environ.get("PAWPOP_ENABLE_ENGINE_K", "0") == "1"
 ENABLE_ENGINE_G = os.environ.get("PAWPOP_ENABLE_ENGINE_G", "1") == "1"
+
+# ------------------------------------------------------------------ ENGINE-M (ModelScope API-Inference, owner token)
+# Free Wan2.2 i2v/t2v via https://api-inference.modelscope.ai/v1
+# (owner token from modelscope.ai; account must be bound to Alibaba Cloud
+# once at https://modelscope.ai/my/settings/account before inference works —
+# until then every call 403/400s and the router backs off cheaply).
+# Daily quota: up to 2,000 account calls, per-model caps (video models lower).
+MS_TOKEN_PATH = Path(os.environ.get(
+    "PAWPOP_MS_TOKEN_PATH", "/home/z/my-project/PAWPOP_STUDIO/secrets/ms_token.txt"))
+MS_BASE = os.environ.get("PAWPOP_MS_BASE",
+                         "https://api-inference.modelscope.ai/v1")
+ENABLE_ENGINE_MS = os.environ.get("PAWPOP_ENABLE_ENGINE_MS", "1") == "1"
+
+
+def ms_token() -> str:
+    try:
+        return MS_TOKEN_PATH.read_text().strip()
+    except Exception:
+        return ""
 
 
 def hf_token() -> str:

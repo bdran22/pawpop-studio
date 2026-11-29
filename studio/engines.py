@@ -11,6 +11,12 @@ ENGINE-F  free Wan2.2-Fast distilled 6-step Space (prithivMLmods/Wan2.2-Fast;
           ~50s/clip, returns base64 video — no result-file 403 issue.
           Quality-fragile on aggressive motion: only fed calm prompts, and
           its clips face the same episode-level QC gate as every other clip)
+ENGINE-M  ModelScope API-Inference (owner token, api-inference.modelscope.ai):
+          free Wan2.2 image-to-video, submit /v1/videos/generations + poll
+          /v1/tasks/{id} (X-ModelScope-Task-Type: video_generation). Needs a
+          one-time Alibaba Cloud binding on the owner's ModelScope account;
+          until then calls fail fast and the router backs off (cheap).
+          Auto-probes candidate models/sizes and remembers the winning combo.
 
 All HF ZeroGPU spaces share ONE daily quota pool per token. The router
 detects "exceeded your free ZeroGPU quota" and demotes E+F for a cooldown
@@ -36,6 +42,211 @@ LOCK = threading.Lock()
 # module-level ZeroGPU quota state (survives within one process run;
 # persisted copies live in engine_status.json)
 _HF = {"dead_until": 0.0, "reason": ""}
+_MS = {"dead_until": 0.0, "reason": ""}
+
+# candidate I2V models on ModelScope (first accepted submit wins and is
+# persisted to work/assets/<ep>/ms_state.json)
+MS_MODELS = ["Wan-AI/wan2.2-i2v-plus", "Wan-AI/wan2.2-i2v-flash",
+             "muse/Wan2.2-I2V-A14B-FP8", "Wan-AI/wan2.5-i2v-preview",
+             "Wan-AI/wan2.2-i2v-fast"]
+MS_SIZES = ["1080x1920", "720x1280", "480x832"]
+
+
+def _ms_state_path(ep_dir) -> Path:
+    return Path(ep_dir) / "ms_state.json"
+
+
+def _ms_load(ep_dir) -> dict:
+    try:
+        return json.loads(_ms_state_path(ep_dir).read_text())
+    except Exception:
+        return {}
+
+
+def _ms_save(ep_dir, st: dict):
+    try:
+        _ms_state_path(ep_dir).write_text(json.dumps(st, indent=1))
+    except Exception:
+        pass
+
+
+def _ms_available() -> bool:
+    if not config.ENABLE_ENGINE_MS or not config.ms_token():
+        return False
+    return time.time() >= _MS["dead_until"]
+
+
+def _ms_block(err: str, mins: float):
+    """Back off after binding/model errors so ticks cost ~1 request."""
+    _MS["dead_until"] = time.time() + mins * 60
+    _MS["reason"] = err[:160]
+    print(f"[engineM] backoff {mins:.0f}min: {err[:140]}", flush=True)
+
+
+def _ms_bind_blocked(err: str) -> bool:
+    e = err.lower()
+    return ("bind" in e or "authentication failed" in e or
+            "401" in e or "403" in e or "unauthorized" in e or
+            "forbidden" in e)
+
+
+def _ms_call(url, payload=None, method=None, timeout=90):
+    import urllib.request as _ur
+    h = {"Authorization": f"Bearer {config.ms_token()}",
+         "Content-Type": "application/json", "User-Agent": "pawpop-engine-m"}
+    if url.endswith("/tasks") or "/tasks/" in url:
+        h["X-ModelScope-Task-Type"] = "video_generation"
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = _ur.Request(url, data=data, method=method or ("POST" if data else "GET"),
+                      headers=h)
+    with _ur.urlopen(req, timeout=timeout) as r:
+        body = r.read().decode()
+    return json.loads(body) if body.strip().startswith("{") else {}
+
+
+def _find_key(obj, key):
+    if isinstance(obj, dict):
+        if key in obj and obj[key] not in (None, "", [], {}):
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def _ms_poll_once(task_id: str):
+    """Return (state, video_url_or_None)."""
+    try:
+        body = _ms_call(f"{config.MS_BASE}/tasks/{task_id}")
+    except urllib.error.HTTPError as e:
+        return f"http{e.code}", None
+    except Exception as e:
+        return f"err:{str(e)[:60]}", None
+    st = str(_find_key(body, "task_status") or "")
+    url = _find_key(body, "url") or _find_key(body, "video_url")
+    return (st or "UNKNOWN"), (str(url) if url else None)
+
+
+def engine_ms_shot(keyframe: str, motion: str, out_path: str, status: dict,
+                   shot_id: str, deadline: float, ep_dir=None) -> bool:
+    """ENGINE-M: ModelScope free Wan2.2 i2v (owner token).
+
+    Self-activates the moment the owner binds Alibaba Cloud on their
+    ModelScope account: submit -> poll -> download -> normalize. Cross-tick
+    resume via status[shot]['ms_task'] (video tasks run 1-5 min, the produce
+    budget may end sooner). Costs ~1 request/tick while the binding is
+    missing (backoff), zero user-visible failure.
+    """
+    out = Path(out_path)
+    if out.exists() and out.stat().st_size > 200000:
+        return True
+    if not _ms_available():
+        return False
+    ep_dir = ep_dir or out.parent.parent
+    st_m = _ms_load(ep_dir)
+    img_b64 = base64.b64encode(Path(keyframe).read_bytes()).decode()
+    data_uri = f"data:image/png;base64,{img_b64}"
+
+    # ---- resume an in-flight task from a previous tick
+    tid = (status.get(shot_id) or {}).get("ms_task")
+    if tid:
+        state, url = _ms_poll_once(tid)
+        if url:
+            raw = _download_bytes(url)
+            if raw:
+                _normalize_to_master(raw, out)
+                if out.stat().st_size > 150000:
+                    _remember(status, shot_id, {"engine": "M", "state": "ok",
+                                                "file": str(out),
+                                                "ms_task": tid,
+                                                "done_at": time.time()})
+                    return True
+        if state in ("FAILED", "CANCELED", "UNKNOWN"):
+            _remember(status, shot_id, {"engine": "M", "state": "failed",
+                                        "err": f"task {state}", "ms_task": None})
+            tid = None
+        elif url is None and state not in ("SUCCEED",):
+            return False  # still RUNNING/PENDING — next tick resumes
+
+    # ---- submit (probe candidates until one is accepted)
+    model = st_m.get("model")
+    size = st_m.get("size")
+    combos = ([(model, size)] if model and size else
+              [(m, s) for m in MS_MODELS for s in MS_SIZES])
+    last_err = ""
+    for m, s in combos:
+        body = {"model": m, "prompt": motion, "size": s, "image_url": data_uri}
+        if not st_m.get("no_duration"):
+            body["duration"] = 5
+        try:
+            resp = _ms_call(f"{config.MS_BASE}/videos/generations", body)
+        except urllib.error.HTTPError as e:
+            last_err = f"{e.code} {e.read().decode(errors='replace')[:200]}"
+            if _ms_bind_blocked(last_err):
+                _ms_block(f"needs aliyun binding: {last_err}", 45)
+                return False
+            continue  # unsupported model/size -> next candidate
+        except Exception as e:
+            last_err = str(e)[:160]
+            continue
+        new_tid = _find_key(resp, "task_id")
+        if new_tid:
+            _ms_save(ep_dir, {**st_m, "model": m, "size": s})
+            _remember(status, shot_id, {"engine": "M", "state": "submitted",
+                                        "ms_task": str(new_tid), "model": m,
+                                        "size": s})
+            # short in-call poll (fits produce budget; resume next tick)
+            t0 = time.time()
+            while time.time() - t0 < min(150.0, max(0.0, deadline - time.time())):
+                time.sleep(20)
+                state, url = _ms_poll_once(str(new_tid))
+                if url:
+                    raw = _download_bytes(url)
+                    if raw:
+                        _normalize_to_master(raw, out)
+                        if out.stat().st_size > 150000:
+                            _remember(status, shot_id,
+                                      {"engine": "M", "state": "ok",
+                                       "file": str(out), "ms_task": str(new_tid),
+                                       "done_at": time.time()})
+                            return True
+                    break
+                if state in ("FAILED", "CANCELED", "UNKNOWN"):
+                    _remember(status, shot_id, {"engine": "M", "state": "failed",
+                                                "err": f"task {state}",
+                                                "ms_task": None})
+                    return False
+            return False
+        msg = json.dumps(resp, ensure_ascii=False)[:200]
+        if "duration" in msg.lower() and "duration" in body:
+            st_m["no_duration"] = 1
+            _ms_save(ep_dir, st_m)
+            continue
+        last_err = msg
+        if "unsupported video model" in msg.lower():
+            continue
+        # unknown error shape — back off briefly, don't hammer
+        _ms_block(f"submit refused: {msg}", 10)
+        return False
+    if last_err:
+        _ms_block(f"no accepted video model: {last_err}", 60)
+    return False
+
+
+def _download_bytes(url: str) -> bytes | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return r.read()
+    except Exception as e:
+        print(f"[engineM] download FAIL {str(e)[:100]}", flush=True)
+        return None
 
 
 def hf_quota_note() -> str:
@@ -195,12 +406,25 @@ def engine_c_shot(keyframe: str, motion: str, out_path: str, status: dict,
 
 
 # ------------------------------------------------------------------ ENGINE-E (free HF Wan2.2)
+_E_DEAD: set[str] = set()  # spaces parked for the current process run
+
+
+def _is_space_broken_error(err) -> bool:
+    """Server-side upload store breakage (uploaded file reference lost inside
+    the space). Distinguished from quota errors: retrying on the SAME space
+    rarely helps within one run, but another pool member may be healthy."""
+    low = str(err).lower()
+    return "no such file or directory" in low and "/tmp/gradio/" in low
+
+
 def engine_hf_shot(keyframe: str, motion: str, out_path: str, status: dict,
                    shot_id: str, deadline: float) -> bool:
-    """Animate one keyframe via the free Wan2.2 i2v Space (owner HF token).
+    """Animate one keyframe via the free Wan2.2 i2v Space pool (owner token).
 
     Raw output is 480x832@16fps ~3.5s; normalized here to 1080x1920@30 so the
-    assembler sees a uniform supply. Returns True on success.
+    assembler sees a uniform supply. Spaces are tried in pool order; a space
+    with a broken upload store is parked for the rest of the process.
+    Returns True on success.
     """
     if not config.ENABLE_ENGINE_E or not _hf_available():
         return False
@@ -213,53 +437,68 @@ def engine_hf_shot(keyframe: str, motion: str, out_path: str, status: dict,
     # Lite mode first when a quota pinch is active: a small GPU-second request
     # can still fit where the full one would be rejected.
     attempts = [(4, 2.5), (6, 3.5)] if _hf_pinch() else [(6, 3.5), (4, 2.5)]
+    spaces = [s for s in config.WAN_SPACE_POOL if s not in _E_DEAD]
+    if config.WAN_SPACE in spaces:  # proven EP004 space keeps priority
+        spaces.remove(config.WAN_SPACE)
+        spaces.insert(0, config.WAN_SPACE)
     last_err = None
-    for round_n in range(2):  # one full retry pass on transient space errors
-        try:
-            from gradio_client import Client, handle_file
-            client = Client(config.WAN_SPACE, token=tok, verbose=False,
-                            download_files=False)
-            for steps, dur in attempts:
-                try:
-                    res = client.predict(input_image=handle_file(keyframe),
-                                         prompt=motion,
-                                         steps=steps, negative_prompt=_NEG_PROMPT,
-                                         duration_seconds=dur,
-                                         guidance_scale=5.0, guidance_scale_2=3.5,
-                                         seed=0, randomize_seed=True,
-                                         api_name="/generate_video")
-                    raw = _extract_video_bytes(res)
-                    if raw is None:
-                        raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
-                    _normalize_to_master(raw, out)
-                    if out.stat().st_size > 150000:
-                        _remember(status, shot_id,
-                                  {"engine": "E", "state": "ok",
-                                   "file": str(out), "mode": f"s{steps}d{dur}",
-                                   "done_at": time.time()})
-                        return True
-                    out.unlink(missing_ok=True)
-                    _remember(status, shot_id, {"engine": "E", "state": "failed",
-                                                "err": "output too small"})
-                    return False
-                except Exception as e:
-                    last_err = e
-                    if _is_transient_space_error(e):
-                        print(f"[engineE:{shot_id}] transient space error, "
-                              f"will retry with fresh client", flush=True)
-                        break  # rebuild client, retry whole attempt list
-                    if not _is_quota_error(e):
-                        raise
-                    print(f"[engineE:{shot_id}] quota at steps={steps}, "
-                          f"trying smaller", flush=True)
-                    _set_pinch()
-            raise last_err if last_err else RuntimeError("all E attempts failed")
-        except Exception as e:
-            last_err = e
-            if round_n == 0 and _is_transient_space_error(e):
-                time.sleep(8)  # space restart settle, then one clean retry
-                continue
+    for space in spaces:
+        for round_n in range(2):  # one full retry pass on transient space errors
+            try:
+                from gradio_client import Client, handle_file
+                client = Client(space, token=tok, verbose=False,
+                                download_files=False)
+                for steps, dur in attempts:
+                    try:
+                        res = client.predict(input_image=handle_file(keyframe),
+                                             prompt=motion,
+                                             steps=steps, negative_prompt=_NEG_PROMPT,
+                                             duration_seconds=dur,
+                                             guidance_scale=5.0, guidance_scale_2=3.5,
+                                             seed=0, randomize_seed=True,
+                                             api_name="/generate_video")
+                        raw = _extract_video_bytes(res)
+                        if raw is None:
+                            raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
+                        _normalize_to_master(raw, out)
+                        if out.stat().st_size > 150000:
+                            _remember(status, shot_id,
+                                      {"engine": "E", "state": "ok",
+                                       "file": str(out),
+                                       "mode": f"{space.split('/')[0]} s{steps}d{dur}",
+                                       "done_at": time.time()})
+                            return True
+                        out.unlink(missing_ok=True)
+                        _remember(status, shot_id, {"engine": "E", "state": "failed",
+                                                    "err": "output too small"})
+                        return False
+                    except Exception as e:
+                        last_err = e
+                        if _is_transient_space_error(e):
+                            print(f"[engineE:{shot_id}] transient space error on "
+                                  f"{space}, will retry with fresh client", flush=True)
+                            break  # rebuild client, retry whole attempt list
+                        if not _is_quota_error(e):
+                            raise
+                        print(f"[engineE:{shot_id}] quota at steps={steps}, "
+                              f"trying smaller", flush=True)
+                        _set_pinch()
+                raise last_err if last_err else RuntimeError("all E attempts failed")
+            except Exception as e:
+                last_err = e
+                if round_n == 0 and _is_transient_space_error(e):
+                    time.sleep(8)  # space restart settle, then one clean retry
+                    continue
+                if _is_transient_space_error(e) or _is_space_broken_error(e):
+                    print(f"[engineE:{shot_id}] parking {space} for this run", flush=True)
+                    _E_DEAD.add(space)
+                break
+        if Path(out_path).exists() and Path(out_path).stat().st_size > 200000:
+            return True  # a later space may have finished while we errored
+        if time.time() > deadline:
             break
+        if last_err is not None and _is_quota_error(last_err):
+            break  # shared ZeroGPU quota is out — no point trying other spaces
     print(f"[engineE:{shot_id}] FAIL {str(last_err)[:180]}", flush=True)
     _note_hf_quota_error(last_err)
     _remember(status, shot_id, {"engine": "E", "state": "failed",
@@ -592,7 +831,14 @@ def produce_shots(jobs: list[dict], ep_dir: Path, deadline: float, max_workers: 
             counter["n"] += 1
             idx = counter["n"]
         done = False
-        # ENGINE-E first: free, proven EP004 quality, no submission throttle.
+        # ENGINE-M first: free ModelScope Wan2.2 i2v (owner token). Costs one
+        # cheap refused request/tick until the aliyun binding exists, then it
+        # is the strongest free engine (10s 1080p-class Wan2.2).
+        if time.time() < deadline:
+            done = engine_ms_shot(job["keyframe"], job["motion"], job["out"],
+                                  status, job["shot_id"], deadline,
+                                  ep_dir=ep_dir)
+        # ENGINE-E: free, proven EP004 quality, no submission throttle.
         if idx % 4 != 0:  # every 4th shot leaves room for C if credits exist
             done = engine_hf_shot(job["keyframe"], job["motion"], job["out"], status,
                                   job["shot_id"], deadline)

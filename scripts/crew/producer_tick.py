@@ -101,6 +101,16 @@ def main():
     rout = run([sys.executable, "/home/z/my-project/scripts/crew/rescue_zai_tasks.py"],
                timeout=200)
 
+    # ENGINE-H: quota-free CPU Wan2.2 space — submit/persist event ids and
+    # harvest finished server-side jobs (queue-full tolerated, opportunistic)
+    try:
+        hout = run([sys.executable, "/home/z/my-project/scripts/crew/cpu_harvest.py",
+                    "--budget-min", "4.5"], timeout=330)
+        hline = next((l for l in (hout.stdout or "").splitlines()
+                      if "tick end" in l or "RESCUED" in l or "COMPLETED" in l), "")
+    except Exception as e:
+        hline = f"FAIL {str(e)[:50]}"
+
     # durability push
     try:
         sync = run([sys.executable, "/home/z/my-project/scripts/gh_sync.py"],
@@ -117,6 +127,8 @@ def main():
         pass
     print(f"PRODUCER vo={vo} kf={kf} clips={cl}/38 status={st.get('status','producing')} "
           f"sync=[{sync_line}]{restored} ({time.time()-t0:.0f}s)")
+    if hline:
+        print(f"  CPU {hline[:110]}")
     for ln in [l for l in (pout.stdout or "").strip().splitlines() if l][-3:]:
         print(f"  PIPE {ln[:110]}")
     rescued = [l for l in (rout.stdout or "").splitlines() if "RESCUED" in l]
