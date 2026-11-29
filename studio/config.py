@@ -96,6 +96,7 @@ HF_QUOTA_COOLDOWN_H = float(os.environ.get("PAWPOP_HF_COOLDOWN_H", "3"))
 # default; producer rounds enable it only for deadline rescue so episodes
 # never ship half-done while waiting for quota/credits.
 ENABLE_ENGINE_K = os.environ.get("PAWPOP_ENABLE_ENGINE_K", "0") == "1"
+ENABLE_ENGINE_G = os.environ.get("PAWPOP_ENABLE_ENGINE_G", "1") == "1"
 
 
 def hf_token() -> str:

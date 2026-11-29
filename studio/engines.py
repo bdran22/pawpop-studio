@@ -392,6 +392,65 @@ def engine_f_shot(keyframe: str, motion: str, out_path: str, status: dict,
         return False
 
 
+# ------------------------------------------------------------------ ENGINE-G (anonymous HF Wan2.2, separate quota pool)
+def engine_g_shot(keyframe: str, motion: str, out_path: str, status: dict,
+                  shot_id: str, deadline: float) -> bool:
+    """ENGINE-G: the same free Wan2.2 Space, called ANONYMOUSLY.
+
+    Anonymous sessions draw from a separate ZeroGPU pool with the lowest
+    queue priority, so a single call often gets 'No GPU available after
+    60s'. But the call is cheap and quota-free: one patient attempt per
+    invocation, repeated every producer tick, harvests whatever slots open
+    (best odds in low-traffic hours). Returns True on success.
+    """
+    if not config.ENABLE_ENGINE_G:
+        return False
+    out = Path(out_path)
+    if out.exists() and out.stat().st_size > 200000:
+        return True
+    try:
+        from gradio_client import Client, handle_file
+        client = Client(config.WAN_SPACE, token=None, verbose=False,
+                        download_files=False)
+        for steps, dur in [(4, 2.5), (6, 3.5)]:
+            try:
+                res = client.predict(input_image=handle_file(keyframe),
+                                     prompt=motion,
+                                     steps=steps, negative_prompt=_NEG_PROMPT,
+                                     duration_seconds=dur,
+                                     guidance_scale=5.0, guidance_scale_2=3.5,
+                                     seed=0, randomize_seed=True,
+                                     api_name="/generate_video")
+                raw = _extract_video_bytes(res)
+                if raw is None:
+                    raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
+                _normalize_to_master(raw, out)
+                if out.stat().st_size > 150000:
+                    _remember(status, shot_id,
+                              {"engine": "G", "state": "ok", "file": str(out),
+                               "mode": f"anon s{steps}d{dur}", "done_at": time.time()})
+                    return True
+                out.unlink(missing_ok=True)
+                _remember(status, shot_id, {"engine": "G", "state": "failed",
+                                            "err": "output too small"})
+                return False
+            except Exception as e:
+                if not _is_quota_error(e):
+                    raise
+                _set_pinch()
+        return False
+    except Exception as e:
+        msg = str(e)[:120]
+        if "No GPU" in msg or "no gpu" in msg.lower():
+            _remember(status, shot_id, {"engine": "G", "state": "queued-out",
+                                        "err": msg})
+            return False
+        print(f"[engineG:{shot_id}] FAIL {msg}", flush=True)
+        _remember(status, shot_id, {"engine": "G", "state": "failed",
+                                    "err": msg})
+        return False
+
+
 def _extract_video_bytes(res) -> bytes | None:
     """Pull mp4 bytes out of a gradio result: base64 data-URL, local file
     path, or http(s) URL."""
@@ -540,6 +599,11 @@ def produce_shots(jobs: list[dict], ep_dir: Path, deadline: float, max_workers: 
         # ENGINE-F: free Wan2.2-Fast, ~50s/clip, calm motion only.
         if not done and time.time() < deadline:
             done = engine_f_shot(job["keyframe"], job["motion"], job["out"], status,
+                                 job["shot_id"], deadline)
+        # ENGINE-G: anonymous ZeroGPU (separate quota pool, patient retry per
+        # tick — harvests open slots even while the token quota is dry).
+        if not done and time.time() < deadline:
+            done = engine_g_shot(job["keyframe"], job["motion"], job["out"], status,
                                  job["shot_id"], deadline)
         if not done and time.time() < deadline:
             done = engine_a_shot(job["keyframe"], job["motion"], job["out"], status,
