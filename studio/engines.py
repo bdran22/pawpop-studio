@@ -214,47 +214,57 @@ def engine_hf_shot(keyframe: str, motion: str, out_path: str, status: dict,
     # can still fit where the full one would be rejected.
     attempts = [(4, 2.5), (6, 3.5)] if _hf_pinch() else [(6, 3.5), (4, 2.5)]
     last_err = None
-    try:
-        from gradio_client import Client, handle_file
-        client = Client(config.WAN_SPACE, token=tok, verbose=False,
-                        download_files=False)
-        for steps, dur in attempts:
-            try:
-                res = client.predict(input_image=handle_file(keyframe),
-                                     prompt=motion,
-                                     steps=steps, negative_prompt=_NEG_PROMPT,
-                                     duration_seconds=dur,
-                                     guidance_scale=5.0, guidance_scale_2=3.5,
-                                     seed=0, randomize_seed=True,
-                                     api_name="/generate_video")
-                raw = _extract_video_bytes(res)
-                if raw is None:
-                    raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
-                _normalize_to_master(raw, out)
-                if out.stat().st_size > 150000:
-                    _remember(status, shot_id,
-                              {"engine": "E", "state": "ok",
-                               "file": str(out), "mode": f"s{steps}d{dur}",
-                               "done_at": time.time()})
-                    return True
-                out.unlink(missing_ok=True)
-                _remember(status, shot_id, {"engine": "E", "state": "failed",
-                                            "err": "output too small"})
-                return False
-            except Exception as e:
-                last_err = e
-                if not _is_quota_error(e):
-                    raise
-                print(f"[engineE:{shot_id}] quota at steps={steps}, "
-                      f"trying smaller", flush=True)
-                _set_pinch()
-        raise last_err if last_err else RuntimeError("all E attempts failed")
-    except Exception as e:
-        print(f"[engineE:{shot_id}] FAIL {str(e)[:180]}", flush=True)
-        _note_hf_quota_error(e)
-        _remember(status, shot_id, {"engine": "E", "state": "failed",
-                                    "err": str(e)[:200]})
-        return False
+    for round_n in range(2):  # one full retry pass on transient space errors
+        try:
+            from gradio_client import Client, handle_file
+            client = Client(config.WAN_SPACE, token=tok, verbose=False,
+                            download_files=False)
+            for steps, dur in attempts:
+                try:
+                    res = client.predict(input_image=handle_file(keyframe),
+                                         prompt=motion,
+                                         steps=steps, negative_prompt=_NEG_PROMPT,
+                                         duration_seconds=dur,
+                                         guidance_scale=5.0, guidance_scale_2=3.5,
+                                         seed=0, randomize_seed=True,
+                                         api_name="/generate_video")
+                    raw = _extract_video_bytes(res)
+                    if raw is None:
+                        raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
+                    _normalize_to_master(raw, out)
+                    if out.stat().st_size > 150000:
+                        _remember(status, shot_id,
+                                  {"engine": "E", "state": "ok",
+                                   "file": str(out), "mode": f"s{steps}d{dur}",
+                                   "done_at": time.time()})
+                        return True
+                    out.unlink(missing_ok=True)
+                    _remember(status, shot_id, {"engine": "E", "state": "failed",
+                                                "err": "output too small"})
+                    return False
+                except Exception as e:
+                    last_err = e
+                    if _is_transient_space_error(e):
+                        print(f"[engineE:{shot_id}] transient space error, "
+                              f"will retry with fresh client", flush=True)
+                        break  # rebuild client, retry whole attempt list
+                    if not _is_quota_error(e):
+                        raise
+                    print(f"[engineE:{shot_id}] quota at steps={steps}, "
+                          f"trying smaller", flush=True)
+                    _set_pinch()
+            raise last_err if last_err else RuntimeError("all E attempts failed")
+        except Exception as e:
+            last_err = e
+            if round_n == 0 and _is_transient_space_error(e):
+                time.sleep(8)  # space restart settle, then one clean retry
+                continue
+            break
+    print(f"[engineE:{shot_id}] FAIL {str(last_err)[:180]}", flush=True)
+    _note_hf_quota_error(last_err)
+    _remember(status, shot_id, {"engine": "E", "state": "failed",
+                                "err": str(last_err)[:200]})
+    return False
 
 
 # ------------------------------------------------------------------ ENGINE-F (free HF Wan2.2-Fast, base64 return)
@@ -275,6 +285,15 @@ _NEG_PROMPT = ("blurry, distorted, deformed, static frame, low quality, "
 # Quota-pinch tracker: when a ZeroGPU request was rejected for requesting
 # more GPU-seconds than remain, small requests may still fit.
 _PINCH_FILE = Path(config.ASSETS) / "_hf_pinch.json"
+
+
+def _is_transient_space_error(err) -> bool:
+    """ZeroGPU spaces restart under load; the uploaded file reference in the
+    space's /tmp/gradio then vanishes and the app raises a file-not-found
+    AppError. A fresh Client + retry succeeds. Not a quota error."""
+    low = str(err).lower()
+    return ("no such file or directory" in low and "/tmp/gradio/" in low) \
+        or "connection errored" in low or "fetch failed" in low
 
 
 def _is_quota_error(err) -> bool:
@@ -317,33 +336,46 @@ def engine_f_shot(keyframe: str, motion: str, out_path: str, status: dict,
         return True
     try:
         from gradio_client import Client
-        client = Client(config.WANFAST_SPACE, token=tok, verbose=False,
-                        download_files=False)
         b64 = ("data:image/png;base64,"
                + base64.b64encode(Path(keyframe).read_bytes()).decode())
         attempts = [(6, 4.0), (4, 3.0)] if _hf_pinch() else [(6, 4.0)]
         last_err = None
-        for steps, dur in attempts:
+        for round_n in range(2):  # one clean retry on transient space errors
+            client = Client(config.WANFAST_SPACE, token=tok, verbose=False,
+                            download_files=False)
             try:
-                res = client.predict(image_b64=b64, prompt=motion, steps=steps,
-                                     negative_prompt=_NEG_PROMPT,
-                                     duration_seconds=dur,
-                                     guidance_scale=4.0, guidance_scale_2=3.0,
-                                     seed=0, randomize_seed=True,
-                                     api_name="/generate_video")
-                raw = _extract_video_bytes(res)
-                if raw is None:
-                    raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
-                _normalize_to_master(raw, out)
-                break
+                for steps, dur in attempts:
+                    try:
+                        res = client.predict(image_b64=b64, prompt=motion, steps=steps,
+                                             negative_prompt=_NEG_PROMPT,
+                                             duration_seconds=dur,
+                                             guidance_scale=4.0, guidance_scale_2=3.0,
+                                             seed=0, randomize_seed=True,
+                                             api_name="/generate_video")
+                        raw = _extract_video_bytes(res)
+                        if raw is None:
+                            raise RuntimeError(f"unexpected result shape {str(res)[:120]}")
+                        _normalize_to_master(raw, out)
+                        break
+                    except Exception as e:
+                        last_err = e
+                        if _is_transient_space_error(e):
+                            print(f"[engineF:{shot_id}] transient space error, "
+                                  f"retrying with fresh client", flush=True)
+                            break
+                        if not _is_quota_error(e):
+                            raise
+                        _set_pinch()
+                        print(f"[engineF:{shot_id}] quota at steps={steps}", flush=True)
+                else:
+                    raise last_err if last_err else RuntimeError("F attempts exhausted")
+                break  # got a raw video (normalize done)
             except Exception as e:
                 last_err = e
-                if not _is_quota_error(e):
-                    raise
-                _set_pinch()
-                print(f"[engineF:{shot_id}] quota at steps={steps}", flush=True)
-        else:
-            raise last_err if last_err else RuntimeError("F attempts exhausted")
+                if round_n == 0 and _is_transient_space_error(e):
+                    time.sleep(8)
+                    continue
+                raise
         if out.stat().st_size > 150000:
             _remember(status, shot_id, {"engine": "F", "state": "ok",
                                         "file": str(out), "done_at": time.time()})

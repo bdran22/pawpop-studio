@@ -139,12 +139,33 @@ def main():
             tar5 = Path("/tmp/ep005_latest.tar.gz")
             with tarfile.open(tar5, "w:gz") as tf:
                 tf.add(EP5, arcname="ep005")
+            # VERIFY the archive really carries every clip/vo/keyframe we
+            # have on disk — a truncated or skipped tar must never become
+            # the "latest" backup (this is how clips were lost before).
+            disk_clips = len(list((EP5 / "clips").glob("*.mp4")))
+            disk_vo = len(list((EP5 / "vo").glob("*")))
+            disk_kf = len(list((EP5 / "keyframes").glob("*")))
+            with tarfile.open(tar5, "r:gz") as verify:
+                names = verify.getnames()
+            tar_clips = sum(1 for n in names
+                            if n.startswith("ep005/clips/") and n.endswith(".mp4"))
+            tar_vo = sum(1 for n in names
+                         if n.startswith("ep005/vo/") and n.count("/") == 2 and
+                         not n.endswith("/"))
+            tar_kf = sum(1 for n in names
+                         if n.startswith("ep005/keyframes/") and n.endswith(".png"))
+            if (tar_clips, tar_vo, tar_kf) != (disk_clips, disk_vo, disk_kf):
+                raise RuntimeError(
+                    f"archive verify FAILED: tar(v={tar_vo},kf={tar_kf},"
+                    f"cl={tar_clips}) != disk(v={disk_vo},kf={disk_kf},"
+                    f"cl={disk_clips}) — refusing to upload a lossy backup")
             rel = get_release(token)
             out5 = upload_asset(rel, token, ASSET5_NAME, tar5)
             MARKER5.write_text(json.dumps({"manifest": m5, "asset_id": out5.get("id"),
                                            "size": tar5.stat().st_size, "at": time.time()}))
             print(f"sync: uploaded {ASSET5_NAME} {tar5.stat().st_size/1e6:.1f}MB "
-                  f"in {time.time()-t5:.0f}s (vo+keyframes+clips+reports)")
+                  f"in {time.time()-t5:.0f}s "
+                  f"(vo={tar_vo} kf={tar_kf} clips={tar_clips} VERIFIED)")
     except Exception as e:
         print(f"sync ep005 FAIL: {str(e)[:140]}")
 

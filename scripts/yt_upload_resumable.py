@@ -75,6 +75,32 @@ def offset_query(location, tok):
         raise
 
 
+def upload_captions(tok, video_id: str, srt_path: Path, language="en"):
+    """Upload closed captions — YouTube indexes caption text, a real SEO
+    factor. Optional: on any API rejection we print and continue (the video
+    itself is already up)."""
+    try:
+        boundary = f"pawpop_{int(time.time())}"
+        meta = json.dumps({"snippet": {
+            "videoId": video_id, "language": language,
+            "name": "English"}}).encode()
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                .encode() + meta +
+                f"\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n"
+                f"Content-Transfer-Encoding: binary\r\n\r\n".encode()
+                + srt_path.read_bytes() + f"\r\n--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            "https://www.googleapis.com/upload/youtube/v3/captions"
+            "?part=snippet&api_version=3", data=body, method="POST",
+            headers={"Authorization": f"Bearer {tok}",
+                     "Content-Type": f"multipart/related; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            j = json.loads(r.read().decode())
+        print(f"CAPTIONS uploaded id={j.get('id')}")
+    except Exception as e:
+        print(f"CAPTIONS skipped ({str(e)[:120]})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", required=True)
@@ -138,6 +164,11 @@ def main():
                         vid = json.loads(r.read().decode())
                         state_path.unlink(missing_ok=True)
                         print(f"UPLOADED video_id={vid.get('id')}")
+                        srt = video.parent / "captions.srt"
+                        if not srt.exists():
+                            srt = video.parent / "build" / "captions.srt"
+                        if srt.exists():
+                            upload_captions(tok, vid.get("id"), srt)
                         return
                     location = r.headers.get("Location", location)
                     offset = end + 1
